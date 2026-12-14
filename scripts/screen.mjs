@@ -23,16 +23,14 @@ const VPNGATE_SOURCES = [
 ];
 
 const DEFAULT_EDGE_HOSTS = [
-    'saas.sin.fan:443',
-    'cf.090227.xyz:443',
-    'cloudflare.182682.xyz:443',
-    'icook.tw:443',
     'www.visa.com.sg:443',
     'www.visa.com.hk:443',
-    'time.is:443',
-    'saas.sin.fan:8443',
-    'cf.090227.xyz:8443',
-    'icook.tw:8443',
+    'www.visa.co.jp:443',
+    'www.visa.com:443',
+    'www.shopify.com:443',
+    'www.wto.org:443',
+    'japan.com:443',
+    'singapore.com:443',
 ];
 
 const EXCLUDED_COUNTRIES = new Set(['HK', 'CN', 'MO', 'RU', 'IR', 'KP']);
@@ -337,12 +335,31 @@ async function main() {
     const selected = [...tier1, ...tier2, ...tier3].slice(0, MAX_SSTP_NODES);
     console.log(`[4/5] Selected SSTP residential exits: ${selected.length} (tier1<=25%: ${tier1.length}, tier2: ${tier2.length})`);
 
-    // Probe Cloudflare 3-network optimal edge hosts
+    // Fetch NebulaGate optimal pool (for fusing high-speed nodes + fast entry hosts + guaranteed fallback)
+    let nebulaLines = [];
+    if (NEBULAGATE_ADD_URL) {
+        try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 10000);
+            const res = await fetch(NEBULAGATE_ADD_URL, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
+            clearTimeout(t);
+            if (res.ok) {
+                nebulaLines = (await res.text())
+                    .split(/\r?\n/)
+                    .map((l) => l.trim())
+                    .filter((l) => l && !l.startsWith('#'));
+            }
+        } catch (err) {
+            console.error('NebulaGate fetch warning:', err.message);
+        }
+    }
+
+    // Probe Cloudflare optimal edge hosts (visa/shopify high-reachability domains)
     const edgeChecks = await runPool(DEFAULT_EDGE_HOSTS, 6, async (e) => ((await probeEdgeHost(e)) ? e : null));
     const liveEdges = edgeChecks.filter(Boolean);
-    const edgeHosts = liveEdges.length > 0 ? liveEdges : DEFAULT_EDGE_HOSTS;
+    const edgeHosts = liveEdges.length > 0 ? liveEdges : ['www.visa.com.sg:443', 'www.visa.com.hk:443'];
 
-    let mode = 'sstp_residential_only';
+    let mode = 'fused_sstp_and_nebulagate';
     let outputLines = [];
 
     if (selected.length >= 2) {
@@ -359,52 +376,41 @@ async function main() {
                 outputLines.push(`${entry}#${remark}${suffix}$${sstpLink}`);
             }
         }
-    } else {
+        // Fuse top 50 NebulaGate optimal nodes underneath so both residential SSTP & high-speed nodes are available
+        if (nebulaLines.length > 0) {
+            outputLines.push(...nebulaLines.slice(0, 50));
+        } else {
+            mode = 'sstp_residential_only';
+        }
+    } else if (nebulaLines.length > 0) {
         mode = 'fallback_nebulagate';
-        console.log('[!] Live SSTP count < 2 -> falling back to NEBULAGATE_ADD_URL...');
-        if (NEBULAGATE_ADD_URL) {
-            try {
-                const ctrl = new AbortController();
-                const t = setTimeout(() => ctrl.abort(), 10000);
-                const res = await fetch(NEBULAGATE_ADD_URL, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
-                clearTimeout(t);
-                if (res.ok) {
-                    outputLines = (await res.text())
-                        .split(/\r?\n/)
-                        .map((l) => l.trim())
-                        .filter((l) => l && !l.startsWith('#'));
-                }
-            } catch (err) {
-                console.error('Fallback NebulaGate fetch failed:', err.message);
+        console.log('[!] Live SSTP count < 2 -> falling back 100% to NebulaGate pool...');
+        outputLines = nebulaLines;
+    } else {
+        // Layer 3 Fallback: preserve previous live GitHub Pages nodes.txt if both failed
+        mode = 'fallback_preserve_last_good';
+        console.log('[!] Both SSTP and NebulaGate unavailable -> preserving previous live nodes.txt...');
+        try {
+            const prevUrl = process.env.PREVIOUS_NODES_URL || 'https://zcc842154520.github.io/sstp-pool/nodes.txt';
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 8000);
+            const prevRes = await fetch(prevUrl, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
+            clearTimeout(t);
+            if (prevRes.ok) {
+                outputLines = (await prevRes.text())
+                    .split(/\r?\n/)
+                    .map((l) => l.trim())
+                    .filter((l) => l && !l.startsWith('#'));
             }
+        } catch (err) {
+            console.error('Preserve previous nodes.txt failed:', err.message);
         }
 
-        // Layer 3 Fallback: preserve previous live GitHub Pages nodes.txt if NebulaGate also failed
-        if (outputLines.length === 0) {
-            mode = 'fallback_preserve_last_good';
-            console.log('[!] NebulaGate empty/unreachable -> preserving previous live nodes.txt...');
-            try {
-                const prevUrl = process.env.PREVIOUS_NODES_URL || 'https://zcc842154520.github.io/sstp-pool/nodes.txt';
-                const ctrl = new AbortController();
-                const t = setTimeout(() => ctrl.abort(), 8000);
-                const prevRes = await fetch(prevUrl, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
-                clearTimeout(t);
-                if (prevRes.ok) {
-                    outputLines = (await prevRes.text())
-                        .split(/\r?\n/)
-                        .map((l) => l.trim())
-                        .filter((l) => l && !l.startsWith('#'));
-                }
-            } catch (err) {
-                console.error('Preserve previous nodes.txt failed:', err.message);
-            }
-        }
-
-        // Layer 4 Ultimate Fallback: probed live Cloudflare 3-network optimal edge hosts (pairs with dns.921219.xyz)
+        // Layer 4 Ultimate Fallback: probed live Cloudflare optimal edge hosts
         if (outputLines.length === 0) {
             mode = 'fallback_cf_optimal_edges';
-            console.log('[!] Using ultimate fallback: live Cloudflare 3-network optimal edge hosts');
-            outputLines = edgeHosts.map((entry, idx) => `${entry}#CF三网优选保底-${idx + 1}`);
+            console.log('[!] Using ultimate fallback: live Cloudflare optimal edge hosts');
+            outputLines = edgeHosts.map((entry, idx) => `${entry}#CF优选保底-${idx + 1}`);
         }
     }
 
