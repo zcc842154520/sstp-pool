@@ -280,7 +280,10 @@ async function main() {
         console.log('[!] Live SSTP count < 2 -> falling back to NEBULAGATE_ADD_URL...');
         if (NEBULAGATE_ADD_URL) {
             try {
-                const res = await fetch(NEBULAGATE_ADD_URL, { headers: { 'User-Agent': 'SSTP-Pool/1.0' } });
+                const ctrl = new AbortController();
+                const t = setTimeout(() => ctrl.abort(), 10000);
+                const res = await fetch(NEBULAGATE_ADD_URL, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
+                clearTimeout(t);
                 if (res.ok) {
                     outputLines = (await res.text())
                         .split(/\r?\n/)
@@ -288,8 +291,36 @@ async function main() {
                         .filter((l) => l && !l.startsWith('#'));
                 }
             } catch (err) {
-                console.error('Fallback fetch failed:', err.message);
+                console.error('Fallback NebulaGate fetch failed:', err.message);
             }
+        }
+
+        // Layer 3 Fallback: preserve previous live GitHub Pages nodes.txt if NebulaGate also failed
+        if (outputLines.length === 0) {
+            mode = 'fallback_preserve_last_good';
+            console.log('[!] NebulaGate empty/unreachable -> preserving previous live nodes.txt...');
+            try {
+                const prevUrl = process.env.PREVIOUS_NODES_URL || 'https://zcc842154520.github.io/sstp-pool/nodes.txt';
+                const ctrl = new AbortController();
+                const t = setTimeout(() => ctrl.abort(), 8000);
+                const prevRes = await fetch(prevUrl, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
+                clearTimeout(t);
+                if (prevRes.ok) {
+                    outputLines = (await prevRes.text())
+                        .split(/\r?\n/)
+                        .map((l) => l.trim())
+                        .filter((l) => l && !l.startsWith('#'));
+                }
+            } catch (err) {
+                console.error('Preserve previous nodes.txt failed:', err.message);
+            }
+        }
+
+        // Layer 4 Ultimate Fallback: probed live Cloudflare 3-network optimal edge hosts (pairs with dns.921219.xyz)
+        if (outputLines.length === 0) {
+            mode = 'fallback_cf_optimal_edges';
+            console.log('[!] Using ultimate fallback: live Cloudflare 3-network optimal edge hosts');
+            outputLines = edgeHosts.map((entry, idx) => `${entry}#CF三网优选保底-${idx + 1}`);
         }
     }
 
