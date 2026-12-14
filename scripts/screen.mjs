@@ -95,8 +95,10 @@ function parseVpnGateCsv(csvText) {
         const port = rem ? Number(rem[2]) : 443;
         if (!port || port < 1 || port > 65535) continue;
 
+        const fqdn = hostName.includes('.') ? hostName : `${hostName}.opengw.net`;
         nodes.push({
             hostName,
+            fqdn,
             ip,
             port,
             score,
@@ -109,10 +111,36 @@ function parseVpnGateCsv(csvText) {
     return nodes;
 }
 
+function readU16(b, off = 0) {
+    return (b[off] << 8) | b[off + 1];
+}
+function buildSstpData(ppp) {
+    const len = 4 + 2 + ppp.length;
+    const f = Buffer.alloc(len);
+    f[0] = 0x10;
+    f[1] = 0x00;
+    f.writeUInt16BE(len & 0x0fff, 2);
+    f[4] = 0xff;
+    f[5] = 0x03;
+    ppp.copy(f, 6);
+    return f;
+}
+function buildPpp(proto, code, id, body) {
+    const len = 4 + body.length;
+    const b = Buffer.alloc(2 + len);
+    b.writeUInt16BE(proto, 0);
+    b[2] = code;
+    b[3] = id;
+    b.writeUInt16BE(len, 4);
+    body.copy(b, 6);
+    return b;
+}
+
 /**
- * Real MS-SSTP TLS handshake probe directly from Node.js TLS socket.
+ * Strict CA-verified MS-SSTP + PPP LCP + PAP (vpn:vpn) + IPCP probe matching Cloudflare Workers `edgetunnel` exactly!
+ * Uses `rejectUnauthorized: true` + `servername: fqdn` so any node that fails CF Workers TLS verification is eliminated.
  */
-function probeSstpEndpoint(ip, port, timeoutMs = 4500) {
+function probeSstpEndpoint(fqdn, port, timeoutMs = 5500) {
     return new Promise((resolve) => {
         const start = Date.now();
         let settled = false;
@@ -124,39 +152,95 @@ function probeSstpEndpoint(ip, port, timeoutMs = 4500) {
         };
 
         const socket = tls.connect({
-            host: ip,
+            host: fqdn,
             port,
-            rejectUnauthorized: false,
+            servername: fqdn,
+            rejectUnauthorized: true,
             timeout: timeoutMs,
         });
 
         const timer = setTimeout(() => finish({ ok: false, rtt: timeoutMs }), timeoutMs);
+        let buf = Buffer.alloc(0);
+        let httpDone = false;
+        let pppId = 1;
+        let papSent = false;
+        let ipcpSent = false;
 
         socket.on('secureConnect', () => {
             const req =
                 'SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\n' +
-                `Host: ${ip}:${port}\r\n` +
+                `Host: ${Number(port) === 443 ? fqdn : `${fqdn}:${port}`}\r\n` +
                 `SSTPCORRELATIONID: {${crypto.randomUUID()}}\r\n` +
                 'Content-Length: 18446744073709551615\r\n\r\n';
-            socket.write(req);
+            const connReq = Buffer.from([0x10, 0x01, 0x00, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x06, 0x00, 0x01]);
+            const lcpReq = buildSstpData(buildPpp(0xc021, 1, pppId++, Buffer.alloc(0)));
+            socket.write(Buffer.concat([Buffer.from(req), connReq, lcpReq]));
         });
 
         socket.on('data', (chunk) => {
-            clearTimeout(timer);
-            const head = chunk.toString('utf8', 0, Math.min(chunk.length, 128));
-            const ok = /^HTTP\/1\.[01]\s+200\b/i.test(head);
-            finish({ ok, rtt: Date.now() - start });
+            buf = Buffer.concat([buf, chunk]);
+            if (!httpDone) {
+                const idx = buf.indexOf('\r\n\r\n');
+                if (idx === -1) return;
+                const head = buf.subarray(0, idx).toString('utf8');
+                buf = buf.subarray(idx + 4);
+                httpDone = true;
+                if (!/^HTTP\/1\.[01]\s+200\b/i.test(head)) {
+                    clearTimeout(timer);
+                    return finish({ ok: false, rtt: Date.now() - start });
+                }
+            }
+            while (buf.length >= 4) {
+                const isCtrl = (buf[1] & 0x01) === 1;
+                const pktLen = readU16(buf, 2) & 0x0fff;
+                if (pktLen < 4) { clearTimeout(timer); return finish({ ok: false, rtt: Date.now() - start }); }
+                if (buf.length < pktLen) break;
+                const pkt = buf.subarray(0, pktLen);
+                buf = buf.subarray(pktLen);
+                if (isCtrl) {
+                    if (readU16(pkt, 4) === 0x0002) {
+                        socket.write(Buffer.from([0x10, 0x01, 0x00, 0x08, 0x00, 0x04, 0x00, 0x00]));
+                    }
+                    continue;
+                }
+                let off = 4;
+                if (pkt[off] === 0xff && pkt[off + 1] === 0x03) off += 2;
+                if (off + 6 > pkt.length) continue;
+                const proto = readU16(pkt, off);
+                const code = pkt[off + 2];
+                const id = pkt[off + 3];
+                const body = pkt.subarray(off + 6);
+
+                if (proto === 0xc021 && code === 1) {
+                    socket.write(buildSstpData(buildPpp(0xc021, 2, id, body)));
+                    if (!papSent) {
+                        papSent = true;
+                        const u = Buffer.from('vpn');
+                        const p = Buffer.from('vpn');
+                        socket.write(buildSstpData(buildPpp(0xc023, 1, pppId++, Buffer.concat([Buffer.from([u.length]), u, Buffer.from([p.length]), p]))));
+                    }
+                } else if (proto === 0xc023) {
+                    if (code === 2 && !ipcpSent) {
+                        ipcpSent = true;
+                        socket.write(buildSstpData(buildPpp(0x8021, 1, pppId++, Buffer.from([0x03, 0x06, 0, 0, 0, 0]))));
+                    } else if (code === 3) {
+                        clearTimeout(timer);
+                        return finish({ ok: false, rtt: Date.now() - start });
+                    }
+                } else if (proto === 0x8021) {
+                    if (code === 1) {
+                        socket.write(buildSstpData(buildPpp(0x8021, 2, id, body)));
+                    } else if (code === 2 || code === 3) {
+                        clearTimeout(timer);
+                        return finish({ ok: true, rtt: Date.now() - start });
+                    }
+                }
+            }
         });
 
-        socket.on('error', () => {
-            clearTimeout(timer);
-            finish({ ok: false, rtt: Date.now() - start });
-        });
-
-        socket.on('timeout', () => {
-            clearTimeout(timer);
-            finish({ ok: false, rtt: timeoutMs });
-        });
+        socket.on('error', () => { clearTimeout(timer); finish({ ok: false, rtt: Date.now() - start }); });
+        socket.on('close', () => { clearTimeout(timer); finish({ ok: false, rtt: Date.now() - start }); });
+        socket.on('timeout', () => { clearTimeout(timer); finish({ ok: false, rtt: timeoutMs }); });
     });
 }
 
@@ -234,9 +318,9 @@ async function main() {
     const unique = [...byIp.values()].sort((a, b) => (b.speedMbps * 2 + b.score / 100000) - (a.speedMbps * 2 + a.score / 100000));
     console.log(`[2/5] Unique residential TCP candidates: ${unique.length}`);
 
-    const probeTargets = unique.slice(0, 60);
+    const probeTargets = unique.slice(0, 80);
     const probeResults = await runPool(probeTargets, 12, async (node) => {
-        const p = await probeSstpEndpoint(node.ip, node.port, 4500);
+        const p = await probeSstpEndpoint(node.fqdn, node.port, 5500);
         return p.ok ? { ...node, probeRtt: p.rtt } : null;
     });
     const liveNodes = probeResults.filter(Boolean);
@@ -267,7 +351,7 @@ async function main() {
             const flag = COUNTRY_FLAGS[n.countryCode] || '🌐';
             const riskLabel = n.fraudScore !== null ? `风险${n.fraudScore}%` : '低延迟';
             const remark = sanitizeRemark(`${flag}-${n.countryCode}-住宅SSTP-${riskLabel}-${n.probeRtt}ms`);
-            const sstpLink = `sstp://vpn:vpn@${n.ip}:${n.port}`;
+            const sstpLink = `sstp://vpn:vpn@${n.fqdn}:${n.port}`;
             for (let k = 0; k < EDGE_PER_NODE; k++) {
                 const entry = edgeHosts[edgeIdx % edgeHosts.length];
                 edgeIdx++;
@@ -338,6 +422,7 @@ async function main() {
         outputLinesCount: outputLines.length,
         activeEdgeHosts: edgeHosts.length,
         nodes: selected.map((n) => ({
+            fqdn: n.fqdn,
             ip: n.ip,
             port: n.port,
             countryCode: n.countryCode,
