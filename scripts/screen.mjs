@@ -493,10 +493,43 @@ async function main() {
         }
     }
 
-    // Probe Cloudflare optimal edge hosts (visa/shopify high-reachability domains)
-    const edgeChecks = await runPool(DEFAULT_EDGE_HOSTS, 6, async (e) => ((await probeEdgeHost(e)) ? e : null));
-    const liveEdges = edgeChecks.filter(Boolean);
-    const edgeHosts = liveEdges.length > 0 ? liveEdges : ['www.visa.com.sg:443', 'www.visa.com.hk:443'];
+    // Select fastest Cloudflare edge hosts:
+    // If ENABLE_TENCENT_GZ_PROBE is true, dynamically benchmark 30+ international CF domains from Tencent Guangzhou (/best-edges)
+    let edgeHosts = [];
+    let bestEdgeSource = 'default_probe';
+    if (ENABLE_TENCENT_GZ_PROBE && TENCENT_PROBE_URL && TENCENT_PROBE_TOKEN) {
+        try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 18000);
+            const beRes = await fetch(`${TENCENT_PROBE_URL}/best-edges`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Probe-Token': TENCENT_PROBE_TOKEN,
+                },
+                body: JSON.stringify({ top: 8 }),
+                signal: ctrl.signal,
+            });
+            clearTimeout(t);
+            if (beRes.ok) {
+                const beData = await beRes.json();
+                if (Array.isArray(beData?.edges) && beData.edges.length >= 2) {
+                    // Exclude community domains known to be blocked on some domestic ISPs
+                    const clean = beData.edges.filter((e) => !/saas\.sin\.fan|cf\.090227\.xyz|icook\.tw/i.test(e));
+                    edgeHosts = clean.length >= 2 ? clean : beData.edges;
+                    bestEdgeSource = 'tencent_gz_live_best_edges';
+                    console.log(`  Live Guangzhou /best-edges OK (${edgeHosts.length} fastest SIN/SJC domains):`, edgeHosts.join(', '));
+                }
+            }
+        } catch (err) {
+            console.log(`  Live Guangzhou /best-edges skipped (${err.message})`);
+        }
+    }
+    if (edgeHosts.length === 0) {
+        const edgeChecks = await runPool(DEFAULT_EDGE_HOSTS, 6, async (e) => ((await probeEdgeHost(e)) ? e : null));
+        const liveEdges = edgeChecks.filter(Boolean);
+        edgeHosts = liveEdges.length > 0 ? liveEdges : ['www.visa.com.sg:443', 'www.visa.com.hk:443'];
+    }
 
     let mode = 'fused_sstp_and_nebulagate';
     let outputLines = [];
@@ -614,6 +647,8 @@ async function main() {
         liveSstpCount: selected.length,
         outputLinesCount: outputLines.length,
         activeEdgeHosts: edgeHosts.length,
+        bestEdgeSource,
+        selectedEdges: edgeHosts,
         tencentGzProbe,
         nodes: selected.map((n) => ({
             fqdn: n.fqdn,
