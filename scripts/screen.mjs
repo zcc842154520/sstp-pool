@@ -50,9 +50,11 @@ const COUNTRY_FLAGS = {
     VN: '🇻🇳', ID: '🇮🇩', IN: '🇮🇳', BR: '🇧🇷', IT: '🇮🇹', ES: '🇪🇸', PL: '🇵🇱',
 };
 
-const MAX_SSTP_NODES = Math.min(40, Math.max(2, Number(process.env.MAX_SSTP_NODES) || 20));
+const MAX_SSTP_NODES = Math.min(60, Math.max(2, Number(process.env.MAX_SSTP_NODES) || 40));
 const EDGE_PER_NODE = Math.min(3, Math.max(1, Number(process.env.EDGE_PER_NODE) || 2));
 const NEBULAGATE_ADD_URL = (process.env.NEBULAGATE_ADD_URL || '').trim();
+const CHECKSOCKS5_URL = (process.env.CHECKSOCKS5_URL || '').trim().replace(/\/+$/, '');
+const GATE_NODES_URL = (process.env.GATE_NODES_URL || 'https://zcc842154520.github.io/gate/nodes.txt').trim();
 
 function sanitizeRemark(str) {
     return String(str || '').replace(/[#$\r\n]/g, '').trim() || '住宅节点';
@@ -291,9 +293,110 @@ async function runPool(items, concurrency, fn) {
     return results;
 }
 
+let checkSocks5RateLimited = false;
+
+/**
+ * Probes an SSTP endpoint via user's Cloudflare CheckSocks5 backend (real CF-edge reachability + true exit IP),
+ * automatically falling back to native strict-CA MS-SSTP/PAP/IPCP probe if CheckSocks5 is unavailable or 429-limited.
+ */
+async function probeViaCheckSocks5OrNative(node) {
+    if (CHECKSOCKS5_URL && !checkSocks5RateLimited) {
+        try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 12000);
+            const url = `${CHECKSOCKS5_URL}/check?sstp=vpn:vpn@${encodeURIComponent(node.fqdn)}:${node.port}`;
+            const res = await fetch(url, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
+            clearTimeout(t);
+            if (res.status === 429) {
+                checkSocks5RateLimited = true;
+            } else if (res.ok) {
+                const d = await res.json().catch(() => null);
+                if (d && d.success === true) {
+                    const exitIp = d.exit?.ip || d.exit?.query || node.ip || '';
+                    const cc = String(d.exit?.countryCode || d.exit?.country_code || node.countryCode || '').toUpperCase();
+                    return {
+                        ok: true,
+                        rtt: Number(d.responseTime) || 1500,
+                        exitIp,
+                        countryCode: cc || node.countryCode || 'UN',
+                        verifiedBy: 'cf_checksocks5',
+                    };
+                }
+                return { ok: false, rtt: Number(d?.responseTime) || 9999 };
+            }
+        } catch {
+            // Fall through to native probe on transient network error
+        }
+    }
+    const native = await probeSstpEndpoint(node.fqdn, node.port, 5500);
+    return {
+        ok: native.ok,
+        rtt: native.rtt,
+        exitIp: node.ip || '',
+        countryCode: node.countryCode || 'UN',
+        verifiedBy: 'native_tls_pap',
+    };
+}
+
+function parseGateNodesTxt(text) {
+    const out = [];
+    const seen = new Set();
+    const countryMap = {
+        '日本': 'JP', '韩国': 'KR', '美国': 'US', '加拿大': 'CA', '台湾': 'TW', '香港': 'HK',
+        '新加坡': 'SG', '英国': 'GB', '德国': 'DE', '法国': 'FR', '荷兰': 'NL', '澳大利亚': 'AU',
+        '泰国': 'TH', '越南': 'VN', '印尼': 'ID', '印度': 'IN', '马来西亚': 'MY', '瑞士': 'CH',
+    };
+    for (const line of String(text || '').split(/\r?\n/)) {
+        const m = line.match(/#([^$]+)\$sstp:\/\/vpn:vpn@([^:\s]+):(\d+)/i);
+        if (!m) continue;
+        const remark = m[1].trim();
+        const fqdn = m[2].trim().toLowerCase();
+        const port = Number(m[3]);
+        const key = `${fqdn}:${port}`;
+        if (!fqdn || !port || seen.has(key)) continue;
+        seen.add(key);
+
+        let cc = '';
+        for (const [cn, code] of Object.entries(countryMap)) {
+            if (remark.includes(cn)) { cc = code; break; }
+        }
+        if (EXCLUDED_COUNTRIES.has(cc)) continue;
+        out.push({
+            hostName: fqdn.split('.')[0],
+            fqdn,
+            ip: '',
+            port,
+            score: 99999999,
+            ping: 50,
+            speedMbps: 100,
+            countryCode: cc || 'UN',
+            operator: 'gate-verified',
+            fromGate: true,
+        });
+    }
+    return out;
+}
+
 async function main() {
-    console.log('[1/5] Fetching VPN Gate sources...');
+    console.log('[1/5] Fetching gate/nodes.txt + VPN Gate sources...');
     const allParsed = [];
+
+    if (GATE_NODES_URL) {
+        try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 10000);
+            const res = await fetch(GATE_NODES_URL, { headers: { 'User-Agent': 'SSTP-Pool/1.0' }, signal: ctrl.signal });
+            clearTimeout(t);
+            if (res.ok) {
+                const gateNodes = parseGateNodesTxt(await res.text());
+                console.log(`  Gate source OK (${gateNodes.length} CF-verified SSTP exits): ${GATE_NODES_URL}`);
+                allParsed.push(...gateNodes);
+            }
+        } catch (err) {
+            console.log(`  Gate source skipped (${err.message})`);
+        }
+    }
+
     for (const src of VPNGATE_SOURCES) {
         try {
             const ctrl = new AbortController();
@@ -302,7 +405,7 @@ async function main() {
             clearTimeout(t);
             if (res.ok) {
                 const parsed = parseVpnGateCsv(await res.text());
-                console.log(`  Source OK (${parsed.length} TCP candidates): ${src}`);
+                console.log(`  VPN Gate source OK (${parsed.length} TCP candidates): ${src}`);
                 allParsed.push(...parsed);
             }
         } catch (err) {
@@ -310,23 +413,47 @@ async function main() {
         }
     }
 
-    const byIp = new Map();
+    // Deduplicate by fqdn:port (preferring gate-verified + enriching with IP/speed from VPN Gate CSV)
+    const byKey = new Map();
     for (const n of allParsed) {
-        if (!byIp.has(n.ip) || n.speedMbps > byIp.get(n.ip).speedMbps) byIp.set(n.ip, n);
+        const key = `${n.fqdn.toLowerCase()}:${n.port}`;
+        const prev = byKey.get(key);
+        if (!prev) {
+            byKey.set(key, n);
+        } else {
+            byKey.set(key, {
+                ...prev,
+                ip: prev.ip || n.ip,
+                countryCode: prev.countryCode !== 'UN' ? prev.countryCode : n.countryCode,
+                operator: prev.operator === 'gate-verified' && n.operator ? n.operator : prev.operator,
+                speedMbps: Math.max(prev.speedMbps || 0, n.speedMbps || 0),
+                fromGate: Boolean(prev.fromGate || n.fromGate),
+            });
+        }
     }
-    const unique = [...byIp.values()].sort((a, b) => (b.speedMbps * 2 + b.score / 100000) - (a.speedMbps * 2 + a.score / 100000));
-    console.log(`[2/5] Unique residential TCP candidates: ${unique.length}`);
+    const unique = [...byKey.values()].sort((a, b) => {
+        if (Boolean(b.fromGate) !== Boolean(a.fromGate)) return b.fromGate ? 1 : -1;
+        return (b.speedMbps * 2 + b.score / 100000) - (a.speedMbps * 2 + a.score / 100000);
+    });
+    console.log(`[2/5] Unique merged SSTP candidates: ${unique.length}`);
 
-    const probeTargets = unique.slice(0, 80);
+    const probeTargets = unique.slice(0, 90);
     const probeResults = await runPool(probeTargets, 12, async (node) => {
-        const p = await probeSstpEndpoint(node.fqdn, node.port, 5500);
-        return p.ok ? { ...node, probeRtt: p.rtt } : null;
+        const p = await probeViaCheckSocks5OrNative(node);
+        if (!p.ok) return null;
+        return {
+            ...node,
+            ip: p.exitIp || node.ip,
+            countryCode: p.countryCode !== 'UN' ? p.countryCode : node.countryCode,
+            probeRtt: p.rtt,
+            verifiedBy: p.verifiedBy,
+        };
     });
     const liveNodes = probeResults.filter(Boolean);
-    console.log(`[3/5] Live MS-SSTP handshake passed: ${liveNodes.length} / ${probeTargets.length}`);
+    console.log(`[3/5] Live SSTP verified (${CHECKSOCKS5_URL ? 'CheckSocks5 + native fallback' : 'native'}): ${liveNodes.length} / ${probeTargets.length}`);
 
-    const scoredNodes = await runPool(liveNodes.slice(0, 35), 8, async (node) => {
-        const fraudScore = await fetchScamalyticsScore(node.ip);
+    const scoredNodes = await runPool(liveNodes.slice(0, 60), 8, async (node) => {
+        const fraudScore = node.ip ? await fetchScamalyticsScore(node.ip) : null;
         return { ...node, fraudScore };
     });
 
