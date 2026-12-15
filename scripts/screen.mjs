@@ -50,7 +50,8 @@ const COUNTRY_FLAGS = {
     VN: '🇻🇳', ID: '🇮🇩', IN: '🇮🇳', BR: '🇧🇷', IT: '🇮🇹', ES: '🇪🇸', PL: '🇵🇱',
 };
 
-const MAX_SSTP_NODES = Math.min(60, Math.max(2, Number(process.env.MAX_SSTP_NODES) || 40));
+const MAX_SSTP_NODES = Math.max(0, Number(process.env.MAX_SSTP_NODES ?? 0)); // 0 = unlimited (output all live residential exits)
+const MAX_PROBE_CANDIDATES = Math.min(250, Math.max(50, Number(process.env.MAX_PROBE_CANDIDATES) || 180));
 const EDGE_PER_NODE = Math.min(3, Math.max(1, Number(process.env.EDGE_PER_NODE) || 2));
 const NEBULAGATE_ADD_URL = (process.env.NEBULAGATE_ADD_URL || '').trim();
 const CHECKSOCKS5_URL = (process.env.CHECKSOCKS5_URL || '').trim().replace(/\/+$/, '');
@@ -437,8 +438,8 @@ async function main() {
     });
     console.log(`[2/5] Unique merged SSTP candidates: ${unique.length}`);
 
-    const probeTargets = unique.slice(0, 90);
-    const probeResults = await runPool(probeTargets, 12, async (node) => {
+    const probeTargets = unique.slice(0, MAX_PROBE_CANDIDATES);
+    const probeResults = await runPool(probeTargets, 14, async (node) => {
         const p = await probeViaCheckSocks5OrNative(node);
         if (!p.ok) return null;
         return {
@@ -452,7 +453,7 @@ async function main() {
     const liveNodes = probeResults.filter(Boolean);
     console.log(`[3/5] Live SSTP verified (${CHECKSOCKS5_URL ? 'CheckSocks5 + native fallback' : 'native'}): ${liveNodes.length} / ${probeTargets.length}`);
 
-    const scoredNodes = await runPool(liveNodes.slice(0, 60), 8, async (node) => {
+    const scoredNodes = await runPool(liveNodes, 10, async (node) => {
         const fraudScore = node.ip ? await fetchScamalyticsScore(node.ip) : null;
         return { ...node, fraudScore };
     });
@@ -460,7 +461,8 @@ async function main() {
     const tier1 = scoredNodes.filter((n) => n.fraudScore !== null && n.fraudScore <= 25).sort((a, b) => a.fraudScore - b.fraudScore || a.probeRtt - b.probeRtt);
     const tier2 = scoredNodes.filter((n) => n.fraudScore === null || (n.fraudScore > 25 && n.fraudScore <= 55)).sort((a, b) => (a.fraudScore ?? 30) - (b.fraudScore ?? 30) || a.probeRtt - b.probeRtt);
     const tier3 = scoredNodes.filter((n) => n.fraudScore !== null && n.fraudScore > 55).sort((a, b) => a.fraudScore - b.fraudScore);
-    const selected = [...tier1, ...tier2, ...tier3].slice(0, MAX_SSTP_NODES);
+    const allSorted = [...tier1, ...tier2, ...tier3];
+    const selected = MAX_SSTP_NODES > 0 ? allSorted.slice(0, MAX_SSTP_NODES) : allSorted;
     console.log(`[4/5] Selected SSTP residential exits: ${selected.length} (tier1<=25%: ${tier1.length}, tier2: ${tier2.length})`);
 
     // Fetch NebulaGate optimal pool (for fusing high-speed nodes + fast entry hosts + guaranteed fallback)
