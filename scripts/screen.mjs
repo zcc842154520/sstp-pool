@@ -17,13 +17,6 @@ import path from 'node:path';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-// =========================================================================
-// 国内腾讯云广州二次连通性测试开关（修改此处 true / false 即可控制开启或关闭）
-// true  = 开启：筛选完成后由腾讯云广州实测节点入口，仅保留国内能通的线路
-// false = 关闭：跳过腾讯云广州二次测试，直接输出全部筛选结果
-// =========================================================================
-const ENABLE_TENCENT_GZ_PROBE = false;
-
 const VPNGATE_SOURCES = [
     'http://www.vpngate.net/api/iphone/',
     'https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html',
@@ -63,8 +56,6 @@ const EDGE_PER_NODE = Math.min(3, Math.max(1, Number(process.env.EDGE_PER_NODE) 
 const NEBULAGATE_ADD_URL = (process.env.NEBULAGATE_ADD_URL || '').trim();
 const CHECKSOCKS5_URL = (process.env.CHECKSOCKS5_URL || '').trim().replace(/\/+$/, '');
 const GATE_NODES_URL = (process.env.GATE_NODES_URL || '').trim();
-const TENCENT_PROBE_URL = (process.env.TENCENT_PROBE_URL || '').trim().replace(/\/+$/, '');
-const TENCENT_PROBE_TOKEN = (process.env.TENCENT_PROBE_TOKEN || '').trim();
 
 function sanitizeRemark(str) {
     return String(str || '').replace(/[#$\r\n]/g, '').trim() || '住宅节点';
@@ -493,43 +484,10 @@ async function main() {
         }
     }
 
-    // Select fastest Cloudflare edge hosts:
-    // If ENABLE_TENCENT_GZ_PROBE is true, dynamically benchmark 30+ international CF domains from Tencent Guangzhou (/best-edges)
-    let edgeHosts = [];
-    let bestEdgeSource = 'default_probe';
-    if (ENABLE_TENCENT_GZ_PROBE && TENCENT_PROBE_URL && TENCENT_PROBE_TOKEN) {
-        try {
-            const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 18000);
-            const beRes = await fetch(`${TENCENT_PROBE_URL}/best-edges`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Probe-Token': TENCENT_PROBE_TOKEN,
-                },
-                body: JSON.stringify({ top: 8 }),
-                signal: ctrl.signal,
-            });
-            clearTimeout(t);
-            if (beRes.ok) {
-                const beData = await beRes.json();
-                if (Array.isArray(beData?.edges) && beData.edges.length >= 2) {
-                    // Exclude community domains known to be blocked on some domestic ISPs
-                    const clean = beData.edges.filter((e) => !/saas\.sin\.fan|cf\.090227\.xyz|icook\.tw/i.test(e));
-                    edgeHosts = clean.length >= 2 ? clean : beData.edges;
-                    bestEdgeSource = 'tencent_gz_live_best_edges';
-                    console.log(`  Live Guangzhou /best-edges OK (${edgeHosts.length} fastest SIN/SJC domains):`, edgeHosts.join(', '));
-                }
-            }
-        } catch (err) {
-            console.log(`  Live Guangzhou /best-edges skipped (${err.message})`);
-        }
-    }
-    if (edgeHosts.length === 0) {
-        const edgeChecks = await runPool(DEFAULT_EDGE_HOSTS, 6, async (e) => ((await probeEdgeHost(e)) ? e : null));
-        const liveEdges = edgeChecks.filter(Boolean);
-        edgeHosts = liveEdges.length > 0 ? liveEdges : ['www.visa.com.sg:443', 'www.visa.com.hk:443'];
-    }
+    // Probe Cloudflare optimal edge hosts
+    const edgeChecks = await runPool(DEFAULT_EDGE_HOSTS, 6, async (e) => ((await probeEdgeHost(e)) ? e : null));
+    const liveEdges = edgeChecks.filter(Boolean);
+    const edgeHosts = liveEdges.length > 0 ? liveEdges : ['www.visa.com.sg:443', 'www.visa.com.hk:443'];
 
     let mode = 'fused_sstp_and_nebulagate';
     let outputLines = [];
@@ -586,54 +544,6 @@ async function main() {
         }
     }
 
-    // Optional Step: Domestic Reachability Verification via Tencent Cloud Guangzhou Server
-    let tencentGzProbe = { enabled: ENABLE_TENCENT_GZ_PROBE, used: false, tested: 0, reachable: 0, beforeLines: outputLines.length, afterLines: outputLines.length };
-    if (ENABLE_TENCENT_GZ_PROBE && TENCENT_PROBE_URL && TENCENT_PROBE_TOKEN && outputLines.length > 0) {
-        const entryOf = (line) => {
-            const raw = line.split('#')[0].trim();
-            return raw.includes(':') ? raw : `${raw}:443`;
-        };
-        const uniqueEntries = [...new Set(outputLines.map(entryOf))];
-        console.log(`[4.5/5] Probing ${uniqueEntries.length} unique entry endpoints via Tencent Guangzhou...`);
-        try {
-            const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 25000);
-            const pRes = await fetch(`${TENCENT_PROBE_URL}/probe`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Probe-Token': TENCENT_PROBE_TOKEN,
-                },
-                body: JSON.stringify({ targets: uniqueEntries }),
-                signal: ctrl.signal,
-            });
-            clearTimeout(t);
-            if (pRes.ok) {
-                const pData = await pRes.json();
-                const rtts = pData?.rtts || {};
-                const filtered = outputLines.filter((line) => Object.prototype.hasOwnProperty.call(rtts, entryOf(line)));
-                tencentGzProbe = {
-                    enabled: true,
-                    used: true,
-                    tested: Number(pData.tested) || uniqueEntries.length,
-                    reachable: Number(pData.reachable) || Object.keys(rtts).length,
-                    beforeLines: outputLines.length,
-                    afterLines: filtered.length,
-                };
-                if (filtered.length > 0) {
-                    outputLines = filtered;
-                    console.log(`  Tencent Guangzhou probe OK: ${tencentGzProbe.reachable}/${tencentGzProbe.tested} entries reachable -> kept ${filtered.length}/${tencentGzProbe.beforeLines} lines`);
-                } else {
-                    console.log('  Tencent Guangzhou probe returned 0 reachable entries -> preserving pre-probe lines as fallback');
-                }
-            } else {
-                console.log(`  Tencent Guangzhou probe HTTP ${pRes.status} -> skipped`);
-            }
-        } catch (err) {
-            console.log(`  Tencent Guangzhou probe failed (${err.message}) -> skipped`);
-        }
-    }
-
     const outDir = path.resolve('public');
     fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(path.join(outDir, 'nodes.txt'), outputLines.join('\n') + '\n', 'utf8');
@@ -647,9 +557,6 @@ async function main() {
         liveSstpCount: selected.length,
         outputLinesCount: outputLines.length,
         activeEdgeHosts: edgeHosts.length,
-        bestEdgeSource,
-        selectedEdges: edgeHosts,
-        tencentGzProbe,
         nodes: selected.map((n) => ({
             fqdn: n.fqdn,
             ip: n.ip,
