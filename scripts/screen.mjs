@@ -22,15 +22,16 @@ const VPNGATE_SOURCES = [
     'https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html',
 ];
 
+// Verified 0%-loss AsiaPac (SIN/SJC) Cloudflare edge hosts benchmarked from Tencent Guangzhou BGP
 const DEFAULT_EDGE_HOSTS = [
+    'www.udacity.com:443',
+    'www.seagate.com:443',
+    'www.shopify.com:443',
+    'www.shopify.com:8443',
+    'www.wto.org:443',
+    'www.glassdoor.com:443',
     'www.visa.com.sg:443',
     'www.visa.com.hk:443',
-    'www.visa.co.jp:443',
-    'www.visa.com:443',
-    'www.shopify.com:443',
-    'www.wto.org:443',
-    'japan.com:443',
-    'singapore.com:443',
 ];
 
 const EXCLUDED_COUNTRIES = new Set(['HK', 'CN', 'MO', 'RU', 'IR', 'KP']);
