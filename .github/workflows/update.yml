@@ -31,7 +31,6 @@ jobs:
           EDGE_PER_NODE: '2'
           NEBULAGATE_ADD_URL: ${{ secrets.NEBULAGATE_ADD_URL }}
           CHECKSOCKS5_URL: ${{ secrets.CHECKSOCKS5_URL }}
-          GATE_NODES_URL: 'https://zcc842154520.github.io/gate/nodes.txt'
         run: node scripts/screen.mjs
 
       - name: Upload Pages artifact

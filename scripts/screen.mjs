@@ -55,7 +55,7 @@ const MAX_PROBE_CANDIDATES = Math.min(250, Math.max(50, Number(process.env.MAX_P
 const EDGE_PER_NODE = Math.min(3, Math.max(1, Number(process.env.EDGE_PER_NODE) || 2));
 const NEBULAGATE_ADD_URL = (process.env.NEBULAGATE_ADD_URL || '').trim();
 const CHECKSOCKS5_URL = (process.env.CHECKSOCKS5_URL || '').trim().replace(/\/+$/, '');
-const GATE_NODES_URL = (process.env.GATE_NODES_URL || 'https://zcc842154520.github.io/gate/nodes.txt').trim();
+const GATE_NODES_URL = (process.env.GATE_NODES_URL || '').trim();
 
 function sanitizeRemark(str) {
     return String(str || '').replace(/[#$\r\n]/g, '').trim() || '住宅节点';
