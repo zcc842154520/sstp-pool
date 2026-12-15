@@ -34,7 +34,7 @@ const DEFAULT_EDGE_HOSTS = [
     'www.visa.com.hk:443',
 ];
 
-const EXCLUDED_COUNTRIES = new Set(['HK', 'CN', 'MO', 'RU', 'IR', 'KP']);
+const EXCLUDED_COUNTRIES = new Set(['CN', 'MO', 'RU', 'IR', 'KP']);
 
 const DATACENTER_KEYWORDS = [
     'amazon', 'aws', 'google', 'microsoft', 'azure', 'digitalocean', 'vultr', 'linode',
@@ -45,7 +45,7 @@ const DATACENTER_KEYWORDS = [
 ];
 
 const COUNTRY_FLAGS = {
-    JP: '🇯🇵', KR: '🇰🇷', US: '🇺🇸', CA: '🇨🇦', TW: '🇹🇼', SG: '🇸🇬', GB: '🇬🇧',
+    JP: '🇯🇵', KR: '🇰🇷', US: '🇺🇸', CA: '🇨🇦', TW: '🇹🇼', HK: '🇭🇰', SG: '🇸🇬', GB: '🇬🇧',
     DE: '🇩🇪', FR: '🇫🇷', NL: '🇳🇱', AU: '🇦🇺', CH: '🇨🇭', SE: '🇸🇪', TH: '🇹🇭',
     VN: '🇻🇳', ID: '🇮🇩', IN: '🇮🇳', BR: '🇧🇷', IT: '🇮🇹', ES: '🇪🇸', PL: '🇵🇱',
 };
