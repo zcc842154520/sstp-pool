@@ -22,7 +22,7 @@ import crypto from 'node:crypto';
 // true  = 开启：筛选完成后由腾讯云广州实测节点入口，仅保留国内能通的线路
 // false = 关闭：跳过腾讯云广州二次测试，直接输出全部筛选结果
 // =========================================================================
-const ENABLE_TENCENT_GZ_PROBE = true;
+const ENABLE_TENCENT_GZ_PROBE = false;
 
 const VPNGATE_SOURCES = [
     'http://www.vpngate.net/api/iphone/',
